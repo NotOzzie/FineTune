@@ -1,7 +1,6 @@
 // FineTune/FineTuneApp.swift
 import SwiftUI
 import UserNotifications
-import FluidMenuBarExtra
 import AppKit
 import os
 
@@ -10,6 +9,14 @@ private let logger = Logger(subsystem: "com.finetuneapp.FineTune", category: "Ap
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDelegate {
     var audioEngine: AudioEngine?
+    /// Set by `FineTuneApp.init`. Run after launch, when the status bar is ready.
+    var makeStatusItem: (@MainActor () -> FluidMenuBarExtraStatusItem)?
+    private var statusItem: FluidMenuBarExtraStatusItem?
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        statusItem = makeStatusItem?()
+        makeStatusItem = nil
+    }
 
     func application(_ application: NSApplication, open urls: [URL]) {
         guard let audioEngine = audioEngine else {
@@ -36,43 +43,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
     }
 }
 
-@MainActor
-protocol FineTuneMenuBarScene {
-    associatedtype Extra: Scene
-    static func make(image: NSImage, isInserted: Binding<Bool>, content: AnyView) -> Extra
-}
-
-private enum FluidExtra: FineTuneMenuBarScene {
-    static func make(image: NSImage, isInserted: Binding<Bool>, content: AnyView) -> some Scene {
-        FluidMenuBarExtra("FineTune", image: image, isInserted: isInserted) { content }
-    }
-}
-
-private enum SonomaExtra: FineTuneMenuBarScene {
-    static func make(image: NSImage, isInserted: Binding<Bool>, content: AnyView) -> some Scene {
-        MenuBarExtra(isInserted: isInserted) {
-            content
-        } label: {
-            Image(nsImage: image).accessibilityLabel("FineTune")
-        }
-        .menuBarExtraStyle(.window)
-    }
-}
-
 @main
-@MainActor
-enum FineTuneMain {
-    static func main() {
-        // FluidMenuBarExtra crashes while building its SwiftUI scene on Sonoma.
-        if #available(macOS 15, *) {
-            FineTuneApp<FluidExtra>.main()
-        } else {
-            FineTuneApp<SonomaExtra>.main()
-        }
-    }
-}
-
-struct FineTuneApp<MenuBar: FineTuneMenuBarScene>: App {
+struct FineTuneApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
     @State private var audioEngine: AudioEngine
     @State private var accessibility: AccessibilityPermissionService
@@ -85,15 +57,11 @@ struct FineTuneApp<MenuBar: FineTuneMenuBarScene>: App {
     @State private var menuBarPopupController: MenuBarPopupController
     @State private var shortcutsRegistry: ShortcutsRegistry
     @State private var resolver: TargetAppResolver
-    @StateObject private var updateManager = UpdateManager()
-    @State private var showMenuBarExtra = true
-
-    /// Snapshot icon computed at launch from the user's chosen style and the current
-    /// default-device volume/mute. The coordinator keeps it in sync afterwards.
-    private let launchIconImage: NSImage
+    @State private var updateManager: UpdateManager
 
     var body: some Scene {
-        // Keep the real Settings scene ahead of FluidExtra's placeholder.
+        // The only scene. The menu bar item and its popup are AppKit, created by
+        // AppDelegate. Both ⌘, and the popup's gear button open this.
         Settings {
             SettingsRootView(
                 settings: audioEngine.settingsManager,
@@ -105,29 +73,6 @@ struct FineTuneApp<MenuBar: FineTuneMenuBarScene>: App {
                 shortcutsRegistry: shortcutsRegistry,
                 updateManager: updateManager
             )
-        }
-        MenuBar.make(image: launchIconImage, isInserted: $showMenuBarExtra, content: AnyView(menuBarContent))
-    }
-
-    @ViewBuilder
-    private var menuBarContent: some View {
-        // `deviceVolumeMonitor` is declared as `any DeviceVolumeProviding` on
-        // AudioEngine so tests can inject mocks; in production it's always the
-        // concrete `DeviceVolumeMonitor` that this view consumes directly.
-        MenuBarPopupView(
-            audioEngine: audioEngine,
-            deviceVolumeMonitor: audioEngine.deviceVolumeMonitor as! DeviceVolumeMonitor,
-            updateManager: updateManager,
-            permission: audioEngine.permission,
-            accessibility: accessibility,
-            mediaKeyStatus: mediaKeyStatus,
-            popupVisibility: popupVisibility,
-            hudController: hudController,
-            mediaKeyMonitor: mediaKeyMonitor
-        )
-        .task {
-            // Idempotent: subsequent task runs (popup re-open) are no-ops inside start().
-            shortcutsRegistry.start()
         }
     }
 
@@ -219,7 +164,7 @@ struct FineTuneApp<MenuBar: FineTuneMenuBarScene>: App {
         )
         // The fallback must go through the shared canvas too, or the status
         // item launches at natural symbol width and jumps on the first apply().
-        launchIconImage = launchState.image.nsImage()
+        let launchIconImage = launchState.image.nsImage()
             ?? MenuBarIconImage.systemSymbol("speaker.wave.2").nsImage()!
 
         // Start Accessibility polling immediately so `isTrustedCached` is live
@@ -234,9 +179,8 @@ struct FineTuneApp<MenuBar: FineTuneMenuBarScene>: App {
         monitor.reconcile()
 
         // Global hotkeys (KeyboardShortcuts SPM, Carbon-backed; no Accessibility
-        // permission required for the hotkey itself). Registry start() is deferred
-        // to a SwiftUI `.task` on the popup content so the FluidMenuBarExtra
-        // status item has been materialized before any hotkey can fire.
+        // permission required for the hotkey itself). Registry start() runs once
+        // the status item exists, so no hotkey can fire before it.
         let popupController = MenuBarPopupController()
         let resolver = TargetAppResolver(
             ownBundleID: Bundle.main.bundleIdentifier ?? "com.finetuneapp.FineTune"
@@ -251,14 +195,34 @@ struct FineTuneApp<MenuBar: FineTuneMenuBarScene>: App {
         )
         _menuBarPopupController = State(initialValue: popupController)
         _shortcutsRegistry = State(initialValue: registry)
-        if #unavailable(macOS 15) {
-            // Native MenuBarExtra mounts the popup lazily. Register before its first open.
-            DispatchQueue.main.async { registry.start() }
-        }
         _resolver = State(initialValue: resolver)
 
         // Pass engine to AppDelegate
         _appDelegate.wrappedValue.audioEngine = engine
+
+        let updateManager = UpdateManager()
+        _updateManager = State(initialValue: updateManager)
+
+        _appDelegate.wrappedValue.makeStatusItem = {
+            // `deviceVolumeMonitor` is declared as `any DeviceVolumeProviding` on
+            // AudioEngine so tests can inject mocks; in production it's always the
+            // concrete `DeviceVolumeMonitor` that this view consumes directly.
+            let statusItem = FluidMenuBarExtraStatusItem(title: "FineTune", image: launchIconImage) {
+                MenuBarPopupView(
+                    audioEngine: engine,
+                    deviceVolumeMonitor: engine.deviceVolumeMonitor as! DeviceVolumeMonitor,
+                    updateManager: updateManager,
+                    permission: permission,
+                    accessibility: accessibilityService,
+                    mediaKeyStatus: statusService,
+                    popupVisibility: popupService,
+                    hudController: hud,
+                    mediaKeyMonitor: monitor
+                )
+            }
+            registry.start()
+            return statusItem
+        }
 
         if permission.status == .unknown {
             permission.request()

@@ -4,19 +4,6 @@ import SwiftUI
 import UniformTypeIdentifiers
 
 struct MenuBarPopupView: View {
-    private static let popupWindowIdentifier = NSUserInterfaceItemIdentifier("FineTune.MenuBarPopup")
-
-    private static var nativePopupWindowIdentifier: NSUserInterfaceItemIdentifier? {
-        if #unavailable(macOS 15) { return popupWindowIdentifier }
-        return nil
-    }
-
-    private static func isPopupWindow(_ window: NSWindow) -> Bool {
-        if let identifier = nativePopupWindowIdentifier {
-            return window.identifier == identifier
-        }
-        return String(describing: type(of: window)).contains("FluidMenuBarExtra")
-    }
     @Bindable var audioEngine: AudioEngine
     @Bindable var deviceVolumeMonitor: DeviceVolumeMonitor
     @ObservedObject var updateManager: UpdateManager
@@ -153,10 +140,7 @@ struct MenuBarPopupView: View {
         .padding(popupDimensions.contentPadding)
         .frame(width: popupDimensions.width)
         .background(
-            WindowAppearanceBridge(
-                appearance: audioEngine.settingsManager.appSettings.appearance.nsAppearance,
-                windowIdentifier: Self.nativePopupWindowIdentifier
-            )
+            WindowAppearanceBridge(appearance: audioEngine.settingsManager.appSettings.appearance.nsAppearance)
                 .frame(width: 0, height: 0)
         )
         .darkGlassBackground()
@@ -213,8 +197,13 @@ struct MenuBarPopupView: View {
             updateSortedDevices()
         }
         .onReceive(NotificationCenter.default.publisher(for: NSWindow.didBecomeKeyNotification)) { notification in
-            // Ignore auxiliary windows so they don’t suppress the HUD.
-            guard let window = notification.object as? NSWindow, Self.isPopupWindow(window) else { return }
+            // Global notification — fires for every window in the process. Filter to
+            // FluidMenuBarExtra's popup window so unrelated windows (the HID-tap
+            // primer, NSAlert panels, etc.) don't mark the popup as visible and
+            // suppress the HUD.
+            guard let window = notification.object as? NSWindow,
+                  String(describing: type(of: window)).contains("FluidMenuBarExtra")
+            else { return }
             isPopupVisible = true
             popupVisibility.isVisible = true
             audioEngine.bluetoothDeviceMonitor.refresh()
@@ -225,7 +214,9 @@ struct MenuBarPopupView: View {
             textEntry.buffer = nil
         }
         .onReceive(NotificationCenter.default.publisher(for: NSWindow.didResignKeyNotification)) { notification in
-            guard let window = notification.object as? NSWindow, Self.isPopupWindow(window) else { return }
+            guard let window = notification.object as? NSWindow,
+                  String(describing: type(of: window)).contains("FluidMenuBarExtra")
+            else { return }
             isPopupVisible = false
             popupVisibility.isVisible = false
             hasKeyboardEngaged = false
@@ -334,7 +325,18 @@ struct MenuBarPopupView: View {
         exitEditModeSaving()
         NSApp.keyWindow?.resignKey()
         NSApp.activate(ignoringOtherApps: true)
+        if #unavailable(macOS 15), performSettingsMenuItem() { return }
         openSettings()
+    }
+
+    /// Runs the app menu's Settings item (⌘,). On macOS 14 `openSettings` may do
+    /// nothing from a view hosted outside a SwiftUI scene, as this popup is.
+    private func performSettingsMenuItem() -> Bool {
+        guard let menu = NSApp.mainMenu?.items.first?.submenu,
+              let index = menu.items.firstIndex(where: { $0.keyEquivalent == "," })
+        else { return false }
+        menu.performActionForItem(at: index)
+        return true
     }
 
     // MARK: - Main Content

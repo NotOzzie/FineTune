@@ -55,13 +55,6 @@ final class MenuBarPopupController: MenuBarPopupControlling {
             NSApp.activate(ignoringOtherApps: true)
         }
 
-        if #unavailable(macOS 15) {
-            // Sonoma uses SwiftUI's window-style MenuBarExtra, whose button has its own action.
-            button.performClick(button)
-            button.isHighlighted = button.state != .off
-            return
-        }
-
         let location = NSPoint(x: button.bounds.midX, y: button.bounds.midY)
         guard let event = NSEvent.mouseEvent(
             with: .leftMouseDown,
