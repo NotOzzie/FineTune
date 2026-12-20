@@ -1,0 +1,116 @@
+name: Sonoma build
+
+# Personal macOS 14 build. Ad-hoc signed, not notarized.
+on:
+  push:
+    branches: [macos-14.6]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # Last toolchain that runs on Sonoma, and the one the Sonoma port was tested with.
+  DEVELOPER_DIR: /Applications/Xcode_16.2.app/Contents/Developer
+  # Match the upstream release. Upstream's update feed marks build 36 (1.7.0) as
+  # compatible with macOS 14.2, so a lower number would be offered that version.
+  APP_VERSION: "1.9.0"
+  APP_BUILD: "38"
+
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 45
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Show toolchain
+        run: sw_vers && xcodebuild -version
+
+      - name: Test
+        run: |
+          set -o pipefail
+          xcodebuild test \
+            -project FineTune.xcodeproj \
+            -scheme FineTune \
+            -configuration Debug \
+            -destination 'platform=macOS' \
+            -derivedDataPath build/test \
+            -skip-testing:FineTuneUITests \
+            -resultBundlePath build/TestResults.xcresult \
+            CODE_SIGN_IDENTITY=- \
+            CODE_SIGNING_REQUIRED=NO 2>&1 | tee build-test.log | grep -E 'error:|warning: .*FineTune/|✘|failed|Test run|\*\* ' || true
+          grep -q '\*\* TEST SUCCEEDED \*\*' build-test.log
+
+      - name: Build
+        run: |
+          set -o pipefail
+          xcodebuild build \
+            -project FineTune.xcodeproj \
+            -scheme FineTune \
+            -configuration Release \
+            -destination 'generic/platform=macOS' \
+            -derivedDataPath build/release \
+            ARCHS="arm64 x86_64" \
+            ONLY_ACTIVE_ARCH=NO \
+            MARKETING_VERSION="$APP_VERSION" \
+            CURRENT_PROJECT_VERSION="$APP_BUILD" \
+            CODE_SIGN_IDENTITY=- \
+            ENABLE_HARDENED_RUNTIME=NO 2>&1 | tee build-release.log | grep -E 'error:|\*\* ' || true
+          grep -q '\*\* BUILD SUCCEEDED \*\*' build-release.log
+
+      - name: Check package
+        run: |
+          APP=build/release/Build/Products/Release/FineTune.app
+          BIN="$APP/Contents/MacOS/FineTune"
+          PLIST="$APP/Contents/Info.plist"
+          plutil -p "$PLIST" | grep -E 'ShortVersion|CFBundleVersion|LSMinimumSystemVersion|CFBundleIdentifier'
+          lipo -archs "$BIN"
+          vtool -show-build "$BIN" | grep -E 'architecture|minos|sdk'
+          codesign --verify --deep --strict --verbose=2 "$APP"
+          codesign -d --entitlements - "$APP"
+          test "$(plutil -extract CFBundleVersion raw "$PLIST")" = "$APP_BUILD"
+          test "$(plutil -extract LSMinimumSystemVersion raw "$PLIST")" = "14.5"
+          lipo "$BIN" -verify_arch arm64 x86_64
+
+      - name: Launch check
+        run: |
+          APP=build/release/Build/Products/Release/FineTune.app
+          open "$APP"
+          sleep 20
+          if ! pgrep -x FineTune; then
+            echo "::error::FineTune exited within 20 seconds"
+            ls ~/Library/Logs/DiagnosticReports || true
+            exit 1
+          fi
+          pkill -x FineTune
+
+      - name: Zip app
+        run: |
+          mkdir -p dist
+          ditto -c -k --sequesterRsrc --keepParent \
+            build/release/Build/Products/Release/FineTune.app \
+            "dist/FineTune-$APP_VERSION-sonoma.zip"
+          shasum -a 256 dist/*.zip
+
+      - name: Upload app
+        uses: actions/upload-artifact@v4
+        with:
+          name: FineTune-sonoma
+          path: dist/*.zip
+          if-no-files-found: error
+
+      - name: Upload logs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-logs
+          path: |
+            build-*.log
+            build/TestResults.xcresult
+          retention-days: 7
