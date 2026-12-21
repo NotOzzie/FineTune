@@ -33,6 +33,7 @@ jobs:
         run: sw_vers && xcodebuild -version
 
       - name: Test
+        timeout-minutes: 15
         run: |
           set -o pipefail
           xcodebuild test \
@@ -42,6 +43,9 @@ jobs:
             -destination 'platform=macOS' \
             -derivedDataPath build/test \
             -skip-testing:FineTuneUITests \
+            -test-timeouts-enabled YES \
+            -default-test-execution-time-allowance 60 \
+            -maximum-test-execution-time-allowance 60 \
             -resultBundlePath build/TestResults.xcresult \
             CODE_SIGN_IDENTITY=- \
             CODE_SIGNING_REQUIRED=NO 2>&1 | tee build-test.log | grep -E 'error:|warning: .*FineTune/|✘|failed|Test run|\*\* ' || true
@@ -106,7 +110,7 @@ jobs:
           if-no-files-found: error
 
       - name: Upload logs
-        if: failure()
+        if: failure() || cancelled()
         uses: actions/upload-artifact@v4
         with:
           name: build-logs
