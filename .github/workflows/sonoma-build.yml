@@ -99,31 +99,44 @@ jobs:
           test "$(plutil -extract LSMinimumSystemVersion raw "$PLIST")" = "14.5"
           lipo "$BIN" -verify_arch arm64 x86_64
 
-      - name: Launch check
+      - name: Create DMG
         run: |
-          APP=build/release/Build/Products/Release/FineTune.app
+          DMG="dist/FineTune-$APP_VERSION-sonoma.dmg"
+          mkdir -p dist build/dmg
+          ditto build/release/Build/Products/Release/FineTune.app build/dmg/FineTune.app
+          ln -s /Applications build/dmg/Applications
+          # hdiutil sometimes fails with "Resource busy" on hosted runners.
+          for i in 1 2 3; do
+            hdiutil create -volname FineTune -srcfolder build/dmg -fs HFS+ -format UDZO -ov "$DMG" && break
+            sleep 5
+          done
+          hdiutil verify "$DMG"
+          shasum -a 256 "$DMG"
+
+      - name: Check app from DMG
+        run: |
+          mkdir -p build/mnt build/installed
+          hdiutil attach "dist/FineTune-$APP_VERSION-sonoma.dmg" -readonly -nobrowse -mountpoint build/mnt
+          ls -l build/mnt
+          test "$(readlink build/mnt/Applications)" = /Applications
+          ditto build/mnt/FineTune.app build/installed/FineTune.app
+          hdiutil detach build/mnt || hdiutil detach -force build/mnt
+          APP=build/installed/FineTune.app
+          codesign --verify --deep --strict --verbose=2 "$APP"
           open "$APP"
           sleep 20
-          if ! pgrep -x FineTune; then
+          if ! pgrep -fl "$APP/Contents/MacOS/FineTune"; then
             echo "::error::FineTune exited within 20 seconds"
             ls ~/Library/Logs/DiagnosticReports || true
             exit 1
           fi
           pkill -x FineTune
 
-      - name: Zip app
-        run: |
-          mkdir -p dist
-          ditto -c -k --sequesterRsrc --keepParent \
-            build/release/Build/Products/Release/FineTune.app \
-            "dist/FineTune-$APP_VERSION-sonoma.zip"
-          shasum -a 256 dist/*.zip
-
       - name: Upload app
         uses: actions/upload-artifact@v4
         with:
           name: FineTune-sonoma
-          path: dist/*.zip
+          path: dist/*.dmg
           if-no-files-found: error
 
       - name: Upload logs
